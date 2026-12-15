@@ -1,0 +1,32 @@
+Dear ST BrightSense user,
+
+Thank you for downloading the ST BrightSense SDK (STSW-IMG507)! We're excited to have you onboard and want to ensure you have the best experience possible. Below, we’ve outlined some key information to help you get started quickly and easily.
+
+
+1. COMPATIBLE HARDWARE
+To find the evaluation hardware compatible with this software package, visit the "Tools & Software" section on the software webpage. You can locate it right below the headline on the software webpage.
+The main hardware you will need for using this software package is our EVK Main (STEVAL-EVK-U0I): https://www.st.com/en/evaluation-tools/steval-evk-u0i.html
+Note also that you can find all ST BrightSense evaluation tools and purchase them online here: https://www.st.com/en/evaluation-tools/cmos-image-sensors-evaluation-tools.html
+
+2. DOCUMENTATION
+Comprehensive manuals and helpful documents are available in the "Documentation" section of the same webpage where you downloaded the software. Simply click "Documentation" below the headline to access them.
+Have a look in particular at our "ST BrightSense Quick Start Guide", available here: https://www.st.com/resource/en/product_presentation/quick-start-guide-st-brightsense.pdf
+
+3. VIDEO TUTORIALS
+Explore step-by-step video tutorials designed to help you navigate the ST BrightSense ecosystem. These tutorials are available on our website and on the YouTube playlist "ST Bright Tips":
+https://youtube.com/playlist?list=PLnMKNibPkDnEDBdApeq5rxlSEz6xcKYSh&si=eEsX2CNEkrytJJfT
+
+4. SUPPORT AND COMMUNITY
+We’re here to support you every step of the way through our community! 
+Join the ST Community to:
+- Get assistance anytime, anywhere.
+- Discover useful tips and tricks from fellow community members.
+- Share your amazing projects and celebrate your accomplishments with us!
+We’d also love to hear your feedback — whether it’s to share your success, express your happiness with our solution, or simply connect. Let’s not forget to celebrate the wins, not just focus on challenges!
+To post in the Imaging Forum and get support, visit: https://community.st.com/t5/imaging-sensors/bd-p/imaging-sensors-forum
+
+
+Thank you for choosing ST BrightSense. We’re thrilled to support your journey and can’t wait to see what you create!
+
+Kind regards,
+The ST BrightSense Team.
