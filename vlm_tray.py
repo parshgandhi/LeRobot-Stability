@@ -1,45 +1,55 @@
-"""Natural-language + visual tray manipulation powered by Gemini VLM.
+"""Natural-language + visual tray manipulation powered by a local (Ollama) or Gemini VLM.
 
 Runs the 50 Hz friction-aware sliding controller continuously while accepting
 natural-language instructions in the terminal (e.g.:
+  - "what do you see?"
   - "move to the top-left corner"
   - "slide 30 mm to the right"
   - "trace a triangle around the tray"
   - "patrol back and forth between left and right"
-  - "move to where my finger is pointing" / "slide next to the coin"
+  - "move to where my finger is pointing" / "slide next to the object"
   - "center" (instant shortcut to (0, 0) mm)
   - "q" or Ctrl+C to stop
 ).
 
-Each instruction grabs the live rectified top-down tray image from tray_vision.py,
-overlays a millimeter coordinate grid so Gemini can ground both spatial commands
-and visual targets (fingers, coins, coasters, obstacles) directly into tray
-(x_mm, y_mm) coordinates, and updates the active waypoint queue without ever
-pausing the 50 Hz servo stabilization loop.
+By default (`--backend ollama --vision tof`), uses a local VLM served by Ollama
+(default `qwen3-vl:4b`, portable between Apple Silicon and NVIDIA Jetson) and the
+VL53L9CX Time-of-Flight sensor via tray_tof.py, sending both a parallax-free
+top-down height-above-tray heatmap and a rectified IR reflectance map with a
+millimeter coordinate grid overlaid. Use `--backend gemini` for Gemini API or
+`--vision camera` to fall back to the RGB camera (tray_vision.py).
 """
 
 import argparse
 import base64
+import json
 import math
 import os
 import queue
 import threading
 import time
+import urllib.error
+import urllib.request
 from typing import List
 
 import cv2
 import numpy as np
-from google import genai
 from pydantic import BaseModel, Field
 
 import dashboard as db
 import friction_control as fc
+import tray_tof
 import tray_vision as tv
 from iNemo_wrapper import iNemoEngine
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
 SAFE_COORD_MM = 50.0        # keep targets clear of the corner ArUco stickers (~62 mm)
-DEFAULT_MODEL = "gemini-4-hydrogen"
+DEFAULT_BACKEND = "ollama"
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+DEFAULT_OLLAMA_MODEL = "qwen3-vl:4b-instruct"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_MODEL = DEFAULT_OLLAMA_MODEL
+VLM_TIMEOUT_S = 60.0
 PLAN_PREVIEW_PATH = "/tmp/vlm_tray_plan.jpg"
 
 
@@ -50,7 +60,7 @@ class Waypoint(BaseModel):
 
 class TrayPlan(BaseModel):
     waypoints_mm: List[Waypoint] = Field(
-        description="Ordered list of (x_mm, y_mm) waypoints in tray coordinates."
+        description="Ordered list of destination (x_mm, y_mm) waypoints in tray coordinates. Use [] only for read-only questions or 'stay/stop'."
     )
     dwell_s: float = Field(
         default=1.0,
@@ -65,7 +75,7 @@ class TrayPlan(BaseModel):
         description="Seconds to wait at level before starting motion (set to 2.0 if a human hand/finger is visible inside the tray, else 0.0)."
     )
     explanation: str = Field(
-        description="One concise sentence explaining what the plan does and why."
+        description="One concise sentence (under 20 words) describing the plan or answering the question."
     )
 
 
@@ -83,11 +93,56 @@ Coordinate System (Tray Frame, origin at centre (0, 0)):
 - Keep all waypoints strictly within [-50, +50] mm on both X and Y so the sliding weight never snags on the corner stickers or falls off the rim.
 
 Guidelines:
+- If the user asks a question about the tray ("what do you see?", "where is the weight?", "is there an obstacle?") without asking to move, return `waypoints_mm=[]` and put a clear, concise answer in `explanation`.
 - For single destinations ("go to top right", "move 25 mm left", "go to the coin/finger"), output 1 waypoint.
 - For shapes or multi-step paths ("trace a square", "do a triangle", "visit all 4 corners", "draw a circle"), output 3 to 8 waypoints tracing that path.
 - Set `loop=True` only when the user asks for continuous/repeating motion ("keep circling", "patrol left and right", "loop around a square").
 - If you see a human hand or finger pointing inside the tray in the image, set the waypoint to the pointed spot and set `wait_before_start_s=2.0` so their hand can clear first.
 """
+
+
+TOF_SYSTEM_INSTRUCTION = """You are the spatial motion planner for a robotic tilting tray (150x150 mm) observed by an overhead Time-of-Flight (ToF) depth + IR reflectance sensor (no RGB color).
+You are given a top-down rectified ToF tray view with a millimeter coordinate grid overlaid (and an IR reflectance view if a second image is provided):
+- Grayscale base = IR reflectance (dark tray, 4 bright white corner markers TL/TR/BR/BL, bright flat objects like coins/tape).
+- Colored overlay = height above tray plane (orthogonally projected, zero parallax; bottom colorbar: purple/red ~20-35 mm for the weight or objects, orange/yellow ~55-80+ mm for tall objects or a human hand/finger).
+
+Coordinate System (Tray Frame, origin at centre (0, 0)):
+- +X (mm) is RIGHT; -X (mm) is LEFT.
+- +Y (mm) is DOWN (bottom); -Y (mm) is UP (top).
+- Safe corners inside the corner markers:
+  - Top-Left (TL): (-42, -42) mm
+  - Top-Right (TR): (+42, -42) mm
+  - Bottom-Right (BR): (+42, +42) mm
+  - Bottom-Left (BL): (-42, +42) mm
+- Keep all waypoints strictly within [-50, +50] mm on both X and Y.
+
+Interpreting the ToF view:
+- The sliding weight is marked by the green circle `weight(x,y)` (~25-35 mm wide, ~30-35 mm tall).
+- A human hand or pointing finger appears as an elongated elevated region (20-100+ mm tall, often orange/yellow) reaching in from an edge; target the fingertip in tray mm and set `wait_before_start_s=2.0`.
+- Other placed objects/obstacles appear as raised colored blobs (distinct from the weight) or bright/dark spots in the grayscale base.
+
+Guidelines:
+- If the user asks a question ("what do you see?", "where is the weight?", "do you see my finger?") without requesting motion, return `waypoints_mm=[]` and answer concisely in `explanation`.
+- For single destinations ("go to top right", "move 30 mm right", "go to where my finger is pointing"), output ONLY 1 destination waypoint — never prepend the current position or old target.
+- For relative moves ("slide 30 mm right"), compute the exact coordinate from the current weight position (clamped to [-50, +50]).
+- For shapes ("trace a triangle", "do a square", "draw a circle"), output 3 to 6 non-collinear waypoints around the tray (e.g. triangle: [(0,-38), (38,32), (-38,32), (0,-38)]).
+- Set `loop=True` only for continuous/repeating commands ("keep circling", "patrol left and right").
+- Set `wait_before_start_s=2.0` if a human hand/finger is visible over the tray, else `0.0`.
+- Keep `explanation` to ONE short sentence (under 20 words).
+"""
+
+
+def _footer_caption(width, text, height=34):
+    bar = np.zeros((height, width, 3), dtype=np.uint8)
+    cv2.putText(bar, text, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (220, 220, 220), 1)
+    return bar
+
+
+def _encode_jpg_b64(img):
+    ok, jpg = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    if not ok:
+        raise RuntimeError("failed to JPEG-encode tray image")
+    return base64.b64encode(jpg.tobytes()).decode("ascii")
 
 
 def render_vlm_frame(rect, cur_pos, cur_target, planned_wps=None):
@@ -148,50 +203,180 @@ def render_vlm_frame(rect, cur_pos, cur_target, planned_wps=None):
     return vis
 
 
-def query_gemini_plan(client, model, instruction, rect, cur_pos, cur_target):
-    """Send the annotated tray view + user command to Gemini and return a TrayPlan."""
-    vis = render_vlm_frame(rect, cur_pos, cur_target)
-    ok, jpg = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-    if not ok:
-        raise RuntimeError("failed to JPEG-encode tray image")
-    b64_img = base64.b64encode(jpg.tobytes()).decode("ascii")
+def _parse_tray_plan(raw_text):
+    """Validate TrayPlan JSON, tolerating fenced or surrounding prose from local models."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise RuntimeError("empty model response")
+    try:
+        return TrayPlan.model_validate_json(text)
+    except Exception:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            return TrayPlan.model_validate_json(text[start:end + 1])
+        raise
 
+
+def check_ollama_ready(ollama_url, model):
+    """Verify Ollama is reachable and the requested model is installed locally."""
+    url = f"{ollama_url.rstrip('/')}/api/tags"
+    try:
+        with urllib.request.urlopen(url, timeout=3.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise SystemExit(
+            f"Cannot reach Ollama at {ollama_url} ({exc}).\n"
+            "Start it with:  ollama serve"
+        )
+    names = [m.get("name", "") for m in data.get("models", [])]
+    if not any(n == model or n.split(":")[0] == model for n in names):
+        avail = ", ".join(names) if names else "(none)"
+        raise SystemExit(
+            f"Ollama model '{model}' not found locally (available: {avail}).\n"
+            f"Pull it with:  ollama pull {model}"
+        )
+
+
+def _call_ollama(ollama_url, model, sys_inst, user_prompt, images_b64, thinking_level):
+    payload = {
+        "model": model,
+        "stream": False,
+        "keep_alive": "15m",
+        "options": {"temperature": 0.1},
+        "format": TrayPlan.model_json_schema(),
+        "messages": [
+            {"role": "system", "content": sys_inst},
+            {"role": "user", "content": user_prompt, "images": images_b64},
+        ],
+    }
+    if thinking_level != "off":
+        payload["think"] = True
+    req = urllib.request.Request(
+        f"{ollama_url.rstrip('/')}/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=VLM_TIMEOUT_S) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Ollama HTTP {exc.code}: {body}") from exc
+    msg = data.get("message") or {}
+    return msg.get("content", "")
+
+
+def query_vlm_plan(
+    client,
+    model,
+    instruction,
+    snap,
+    cur_pos,
+    cur_target,
+    vision_mode="tof",
+    thinking_level="off",
+    backend=DEFAULT_BACKEND,
+    ollama_url=DEFAULT_OLLAMA_URL,
+):
+    """Send the annotated tray view(s) + user command to the VLM and return a TrayPlan."""
     pos_str = f"({cur_pos[0]:+.1f}, {cur_pos[1]:+.1f}) mm" if cur_pos is not None else "unknown (occluded)"
     tgt_str = f"({cur_target[0]:+.1f}, {cur_target[1]:+.1f}) mm"
     prompt = (
         f"Current weight position: {pos_str}\n"
-        f"Current active target: {tgt_str}\n"
         f"User instruction: {instruction}\n"
-        "Return the waypoint plan in tray coordinates (mm)."
+        "Return a TrayPlan JSON object with waypoints_mm and explanation."
     )
 
-    interaction = client.interactions.create(
-        model=model,
-        system_instruction=SYSTEM_INSTRUCTION,
-        input=[
+    if vision_mode == "tof":
+        height_rect, refl_rect = snap if isinstance(snap, tuple) else (snap, None)
+        h_vis = np.vstack([
+            render_vlm_frame(height_rect, cur_pos, cur_target),
+            tray_tof.height_colorbar(tv.RECT_PX),
+        ])
+        r_vis = np.vstack([
+            render_vlm_frame(refl_rect, cur_pos, cur_target),
+            _footer_caption(tv.RECT_PX, "ToF IR Reflectance (bright = white markers / flat objects)"),
+        ])
+        # Write input views right away so PLAN_PREVIEW_PATH is always inspectable even on error/timeout.
+        cv2.imwrite(PLAN_PREVIEW_PATH, np.hstack([h_vis, r_vis]))
+        sys_inst = TOF_SYSTEM_INSTRUCTION
+        h_b64 = _encode_jpg_b64(h_vis)
+        r_b64 = _encode_jpg_b64(r_vis)
+        # For local Ollama, send the single composite height+IR image (2x faster vision encoding);
+        # for Gemini cloud API, send both views.
+        h_small = cv2.resize(h_vis, (448, int(round(h_vis.shape[0] * 448 / h_vis.shape[1]))),
+                             interpolation=cv2.INTER_AREA)
+        images_b64 = [_encode_jpg_b64(h_small)]
+        ollama_prompt = prompt
+        gemini_inputs = [
             {"type": "text", "text": prompt},
-            {"type": "image", "data": b64_img, "mime_type": "image/jpeg"},
-        ],
-        response_format={
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": TrayPlan.model_json_schema(),
-        },
-    )
-    plan = TrayPlan.model_validate_json(interaction.output_text)
+            {"type": "text", "text": "Image 1 - Top-down ToF height-above-tray map (mm grid + height colorbar):"},
+            {"type": "image", "data": h_b64, "mime_type": "image/jpeg"},
+            {"type": "text", "text": "Image 2 - Top-down ToF IR reflectance map (same mm grid):"},
+            {"type": "image", "data": r_b64, "mime_type": "image/jpeg"},
+        ]
+    else:
+        vis = render_vlm_frame(snap, cur_pos, cur_target)
+        cv2.imwrite(PLAN_PREVIEW_PATH, vis)
+        sys_inst = SYSTEM_INSTRUCTION
+        v_b64 = _encode_jpg_b64(vis)
+        images_b64 = [v_b64]
+        ollama_prompt = prompt
+        gemini_inputs = [
+            {"type": "text", "text": prompt},
+            {"type": "image", "data": v_b64, "mime_type": "image/jpeg"},
+        ]
 
-    # Clamp all waypoints into safe tray bounds
+    if backend == "ollama":
+        raw_text = _call_ollama(ollama_url, model, sys_inst, ollama_prompt, images_b64, thinking_level)
+    else:
+        g_think = "low" if thinking_level == "off" else thinking_level
+        interaction = client.interactions.create(
+            model=model,
+            system_instruction=sys_inst,
+            input=gemini_inputs,
+            generation_config={"thinking_level": g_think},
+            store=False,
+            timeout=VLM_TIMEOUT_S,
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": TrayPlan.model_json_schema(),
+            },
+        )
+        raw_text = interaction.output_text
+        if not raw_text:
+            raise RuntimeError(f"empty model response (status={getattr(interaction, 'status', None)})")
+
+    plan = _parse_tray_plan(raw_text)
+
+    # Clamp all waypoints into safe tray bounds (empty list means Q&A / no motion)
     clamped = []
     for wp in plan.waypoints_mm:
         cx = float(np.clip(wp.x_mm, -SAFE_COORD_MM, SAFE_COORD_MM))
         cy = float(np.clip(wp.y_mm, -SAFE_COORD_MM, SAFE_COORD_MM))
         clamped.append((cx, cy))
-    if not clamped:
-        clamped = [(float(cur_target[0]), float(cur_target[1]))]
 
-    preview = render_vlm_frame(rect, cur_pos, cur_target, planned_wps=clamped)
+    if vision_mode == "tof":
+        height_rect, refl_rect = snap if isinstance(snap, tuple) else (snap, None)
+        h_prev = np.vstack([
+            render_vlm_frame(height_rect, cur_pos, cur_target, planned_wps=clamped or None),
+            tray_tof.height_colorbar(tv.RECT_PX),
+        ])
+        r_prev = np.vstack([
+            render_vlm_frame(refl_rect, cur_pos, cur_target, planned_wps=clamped or None),
+            _footer_caption(tv.RECT_PX, "ToF IR Reflectance (bright = white markers / flat objects)"),
+        ])
+        preview = np.hstack([h_prev, r_prev])
+    else:
+        preview = render_vlm_frame(snap, cur_pos, cur_target, planned_wps=clamped or None)
     cv2.imwrite(PLAN_PREVIEW_PATH, preview)
     return plan, clamped
+
+
+query_gemini_plan = query_vlm_plan
 
 
 def hold(tracker, level, seconds):
@@ -217,16 +402,34 @@ def wait_for_weight(tracker, vision, level, timeout_s=180.0):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default=DEFAULT_MODEL,
-                    help=f"Gemini model name (default: {DEFAULT_MODEL})")
+    ap.add_argument("--backend", choices=["ollama", "gemini"], default=DEFAULT_BACKEND,
+                    help=f"VLM backend: local Ollama or Gemini API (default: {DEFAULT_BACKEND})")
+    ap.add_argument("--model", default=None,
+                    help=f"model name (default: {DEFAULT_OLLAMA_MODEL} for ollama, {DEFAULT_GEMINI_MODEL} for gemini)")
+    ap.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL,
+                    help=f"Ollama server URL (default: {DEFAULT_OLLAMA_URL})")
+    ap.add_argument("--thinking", choices=["off", "low", "medium", "high"], default=None,
+                    help="thinking mode (default: off for ollama, low for gemini)")
     ap.add_argument("--target", nargs=2, type=float, default=[0.0, 0.0],
                     metavar=("X_MM", "Y_MM"), help="initial target in tray mm (default centre)")
+    ap.add_argument("--vision", choices=["tof", "camera"], default="tof",
+                    help="tray sensor: VL53L9 ToF (tray_tof.py) or RGB camera (tray_vision.py)")
     args = ap.parse_args()
 
-    if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
-        raise SystemExit("GEMINI_API_KEY is not set. Run: export GEMINI_API_KEY='your_key'")
+    if args.model is None:
+        args.model = DEFAULT_OLLAMA_MODEL if args.backend == "ollama" else DEFAULT_GEMINI_MODEL
+    if args.thinking is None:
+        args.thinking = "off" if args.backend == "ollama" else "low"
 
-    client = genai.Client()
+    client = None
+    if args.backend == "ollama":
+        check_ollama_ready(args.ollama_url, args.model)
+        print(f"[Init] Ollama ready at {args.ollama_url} ({args.model}).")
+    else:
+        if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+            raise SystemExit("GEMINI_API_KEY is not set. Run: export GEMINI_API_KEY='your_key'")
+        from google import genai
+        client = genai.Client()
     calib = fc.FrictionCalib.load()
     J_pinv = np.load(db.J_PINV_PATH)
 
@@ -243,13 +446,18 @@ def main():
         raise SystemExit("no IMU data in 5s")
     print("[Init] IMU live.")
 
-    vision = tv.VisionThread(debug_dropouts=True)
+    if args.vision == "tof":
+        vision = tray_tof.ToFVisionThread(debug_dropouts=True)
+    else:
+        vision = tv.VisionThread(debug_dropouts=True)
     vision.start()
-    time.sleep(1.0)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not vision.markers_ok():
+        time.sleep(0.1)
     if not vision.markers_ok():
         vision.stop()
         robot.disconnect()
-        raise SystemExit(f"fewer than {tv.MIN_MARKERS} of the 4 tray markers visible — check the camera")
+        raise SystemExit(f"fewer than {tv.MIN_MARKERS} of the 4 tray markers visible — check the {args.vision}")
 
     cmd_queue = queue.Queue()
     plan_queue = queue.Queue()
@@ -272,6 +480,15 @@ def main():
               f"{math.degrees(level[1]):+.2f}) deg from the startup pose — moving there")
         hold(tracker, level, 1.5)
 
+        if args.vision == "tof":
+            print("[Init] recording the empty-tray ToF background (3 s) ...")
+            vision.start_background_capture()
+            hold(tracker, level, 3.0)
+            n_bg = vision.finish_background_capture()
+            if n_bg < 30:
+                raise RuntimeError(f"ToF background: only {n_bg} frames with all 4 markers")
+            print(f"[Init] ToF background from {n_bg} frames.")
+
         print("\n>>> Place the weight on the tray.")
         print(">>> The arm is holding level — safe to reach in.")
         start = wait_for_weight(tracker, vision, level)
@@ -287,16 +504,19 @@ def main():
         hold_since = None
         pause_until = 0.0
         planning_busy = False
+        planning_since = 0.0
+        next_wait_print = 0.0
         has_command = False
         announced_done = True
 
-        ctrl = fc.FrictionController(calib, waypoints[0])
+        rim = tray_tof.RIM_MM if args.vision == "tof" else fc.RIM_MM
+        ctrl = fc.FrictionController(calib, waypoints[0], rim_mm=rim)
         est = fc.WeightEstimator()
         t0 = time.monotonic()
         next_print = 0.0
 
         print("\n======================================================================")
-        print(f"[VLM Tray Ready] Model: {args.model}")
+        print(f"[VLM Tray Ready] Backend: {args.backend} | Model: {args.model} (thinking={args.thinking}) | Vision: {args.vision}")
         print("Type a natural-language command below and press Enter:")
         print("  Examples:")
         print("    move to the top left corner")
@@ -310,12 +530,16 @@ def main():
 
         threading.Thread(target=stdin_reader, daemon=True).start()
 
-        def run_vlm_worker(user_text, rect_snap, pos_snap, tgt_snap):
+        def run_vlm_worker(user_text, snap, pos_snap, tgt_snap):
             nonlocal planning_busy
             try:
                 t_call = time.monotonic()
-                plan, wps = query_gemini_plan(
-                    client, args.model, user_text, rect_snap, pos_snap, tgt_snap
+                plan, wps = query_vlm_plan(
+                    client, args.model, user_text, snap, pos_snap, tgt_snap,
+                    vision_mode=args.vision,
+                    thinking_level=args.thinking,
+                    backend=args.backend,
+                    ollama_url=args.ollama_url,
                 )
                 dt_ms = (time.monotonic() - t_call) * 1000.0
                 plan_queue.put((plan, wps, dt_ms, None))
@@ -351,25 +575,36 @@ def main():
                     print("\n[Command] Moving to centre (0, 0) mm ...")
                     continue
                 if planning_busy:
-                    print("[VLM] Still planning previous command — please wait a moment ...")
+                    print("[VLM] Still planning previous command — please wait a moment ...", flush=True)
                     continue
                 planning_busy = True
-                rect_snap = vision.read_rect()
-                print(f"[VLM] Grounding '{user_cmd}' with {args.model} ...")
+                planning_since = now
+                next_wait_print = now + 5.0
+                snap = vision.read_vlm_views() if args.vision == "tof" else vision.read_rect()
+                print(f"[VLM] Grounding '{user_cmd}' with {args.model} ({args.vision}, thinking={args.thinking}) ...", flush=True)
                 threading.Thread(
                     target=run_vlm_worker,
-                    args=(user_cmd, rect_snap, cur_pos, ctrl.target.copy()),
+                    args=(user_cmd, snap, cur_pos, ctrl.target.copy()),
                     daemon=True,
                 ).start()
 
             if stop_event.is_set():
                 break
 
+            if planning_busy and now >= next_wait_print:
+                print(f"  [VLM] waiting for response ({now - planning_since:.0f}s) ...", flush=True)
+                next_wait_print = now + 5.0
+
             # Check for completed VLM plans
             while not plan_queue.empty():
                 plan, wps, dt_ms, err = plan_queue.get_nowait()
                 if err is not None:
-                    print(f"\n[VLM Error] {err}")
+                    print(f"\n[VLM Error] {type(err).__name__}: {err}", flush=True)
+                    print("\nCommand > ", end="", flush=True)
+                    continue
+                if not wps:
+                    print(f"\n[VLM ({dt_ms:.0f} ms)] {plan.explanation}", flush=True)
+                    print(f"  Preview   : {PLAN_PREVIEW_PATH}", flush=True)
                     print("\nCommand > ", end="", flush=True)
                     continue
                 waypoints = wps
@@ -384,11 +619,11 @@ def main():
                 if cur_pos is not None and np.linalg.norm(ctrl.target - cur_pos) > fc.TOL_MM:
                     ctrl._enter("break", now, u=ctrl.target - cur_pos)
                 wp_str = " -> ".join(f"({x:+.0f},{y:+.0f})" for x, y in waypoints)
-                print(f"\n[VLM Plan ({dt_ms:.0f} ms)] {plan.explanation}")
-                print(f"  Waypoints : {wp_str} mm  (dwell={dwell_s:.1f}s, loop={loop_path})")
+                print(f"\n[VLM Plan ({dt_ms:.0f} ms)] {plan.explanation}", flush=True)
+                print(f"  Waypoints : {wp_str} mm  (dwell={dwell_s:.1f}s, loop={loop_path})", flush=True)
                 if plan.wait_before_start_s > 0:
-                    print(f"  Waiting {plan.wait_before_start_s:.1f}s at level before moving ...")
-                print(f"  Preview   : {PLAN_PREVIEW_PATH}")
+                    print(f"  Waiting {plan.wait_before_start_s:.1f}s at level before moving ...", flush=True)
+                print(f"  Preview   : {PLAN_PREVIEW_PATH}", flush=True)
 
             # Before first command: hold level. Once a command is given: keep
             # FrictionController active continuously (just like center_weight.py)

@@ -294,14 +294,15 @@ SLOPE_SLEW_DEG_S = 40.0
 MIN_MOVE_S = 0.25           # dwell in MOVE before a slow reading can mean "stuck"
 DITHER_DEG = 0.25           # only while breaking loose
 DITHER_HZ = 3.0
-RIM_MM = 73.0               # per axis (square tray)
+RIM_MM = 73.0               # per axis (square tray), camera mm; the ToF passes its own rim_mm
 
 
 class FrictionController:
     """Break / move / hold controller for a sliding weight. Angles in radians."""
 
-    def __init__(self, calib, target_mm=(0.0, 0.0)):
+    def __init__(self, calib, target_mm=(0.0, 0.0), rim_mm=RIM_MM):
         self.c = calib
+        self.rim_mm = rim_mm
         self.target = np.array(target_mm, float)
         self.phase = "hold"
         self.phase_since = 0.0
@@ -351,7 +352,7 @@ class FrictionController:
                                        SLOPE_HARD_MAX_DEG))
 
         # Near the rim and still heading out: level, let friction stop it.
-        edge = np.abs(est.pos) > RIM_MM
+        edge = np.abs(est.pos) > self.rim_mm
         if np.any(edge & (np.sign(est.pos) * v > V_STOP_MM_S)):
             if self.phase != "hold":
                 self._enter("hold", now)

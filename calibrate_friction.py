@@ -58,6 +58,27 @@ STILL_MM = 1.4              # resting = all positions over STILL_S within this o
 STILL_S = 0.35
 REST_TIMEOUT_S = 4.5        # after returning home, the weight must rest within this
 ONSET_MM = 1.0              # a slide starts/ends where the weight is this close to rest
+# The mm/speed values above are the camera's noise floor. Each sweep first measures how
+# much the weight reading wanders while the weight rests (sensor noise + tray twitch) and
+# raises these thresholds to clear that; see _measure_noise(). The camera values remain
+# the minimum, so a quiet sensor behaves exactly as before.
+NOISE = {"still_mm": STILL_MM, "break_mm": BREAK_MM, "break_speed": BREAK_SPEED_MM_S,
+         "onset_mm": ONSET_MM, "creep_mm_s": 3.0, "spread_mm": 0.0, "speed_mm_s": 0.0}
+
+
+def _measure_noise(pos, speed):
+    """Set NOISE from readings taken while the weight rests (95th percentiles)."""
+    if len(pos) < 10:
+        return
+    pos = np.array(pos)
+    spread = float(np.percentile(np.linalg.norm(pos - np.median(pos, axis=0), axis=1), 95))
+    spd = float(np.percentile(speed, 95))
+    NOISE.update(spread_mm=spread, speed_mm_s=spd,
+                 still_mm=max(STILL_MM, 2.0 * spread),        # all rest readings within this
+                 break_mm=max(BREAK_MM, 3.0 * spread),        # clearly beyond the wander
+                 break_speed=max(BREAK_SPEED_MM_S, spd),
+                 onset_mm=max(ONSET_MM, spread),
+                 creep_mm_s=max(3.0, spd))
 ONSET_MAX_LOOKBACK_S = 0.35 # at 0.5 deg/s, breakaway occurs ~0.15-0.30 s before BREAK_MM
 IMU_LAG_S = 0.14            # shift slide_tilts window to match fused IMU filter lag
 MIN_SLIDE_SAMPLES = 8       # IMU samples needed to average theta_k over a slide
@@ -164,10 +185,10 @@ def axis_sweep(tracker, vision, clock, idx, level, first_sign):
                 recent.popleft()
             if recent and now - recent[0][0] >= STILL_S - 2 * DT and len(recent) >= 5:
                 pts = np.array([p for _, p in recent])
-                if np.max(np.linalg.norm(pts - pts.mean(axis=0), axis=1)) < STILL_MM:
+                if np.max(np.linalg.norm(pts - pts.mean(axis=0), axis=1)) < NOISE["still_mm"]:
                     return len(log) - 1, pts.mean(axis=0)
             if sign != 0 and u_fwd is not None and e is not None and now - t_start > 0.25:
-                if float(e.vel @ u_fwd) > 3.0:
+                if float(e.vel @ u_fwd) > NOISE["creep_mm_s"]:
                     cmd[idx] -= 1.5 * sign * rate
             if now - t_start > timeout_s:
                 raise SweepFailed("weight never came to rest", arming=arming)
@@ -191,7 +212,7 @@ def axis_sweep(tracker, vision, clock, idx, level, first_sign):
                 recent.popleft()
             if recent and now - recent[0][0] >= STILL_S - 2 * DT and len(recent) >= 5:
                 pts = np.array([p for _, p in recent])
-                if np.max(np.linalg.norm(pts - pts.mean(axis=0), axis=1)) < STILL_MM:
+                if np.max(np.linalg.norm(pts - pts.mean(axis=0), axis=1)) < NOISE["still_mm"]:
                     break
             cmd[idx] += sign * rate
             ramped += rate
@@ -203,15 +224,17 @@ def axis_sweep(tracker, vision, clock, idx, level, first_sign):
 
     def ramp_until_break(sign, start_pos):
         ramped = 0.0
+        b_mm, b_spd = NOISE["break_mm"], NOISE["break_speed"]
         while True:
             cmd[idx] += sign * rate
             ramped += rate
             if ramped > math.radians(MAX_RAMP_DEG):
-                raise SweepFailed(f"weight never slid within {MAX_RAMP_DEG:.0f}deg")
+                raise SweepFailed(f"weight never slid within {MAX_RAMP_DEG:.0f}deg "
+                                  f"(measured tilt {math.degrees(log[-1][1]):+.1f}deg)")
             e = tick()
-            if (e is not None and np.linalg.norm(e.pos - start_pos) >= BREAK_MM
-                    and (e.speed >= BREAK_SPEED_MM_S
-                         or np.linalg.norm(e.pos - start_pos) >= 3.5)):
+            if (e is not None and np.linalg.norm(e.pos - start_pos) >= b_mm
+                    and (e.speed >= b_spd
+                         or np.linalg.norm(e.pos - start_pos) >= 1.6 * b_mm)):
                 d = e.pos - start_pos
                 u_fwd = d / max(float(np.linalg.norm(d)), 1e-9)
                 return len(log) - 1, u_fwd, float(cmd[idx])
@@ -227,8 +250,16 @@ def axis_sweep(tracker, vision, clock, idx, level, first_sign):
                 break
         cmd[idx] = rest_cmd
 
-    for _ in range(int(SETTLE_S / DT)):
-        tick()
+    rest_pos, rest_spd = [], []
+    for k in range(int(SETTLE_S / DT)):
+        e = tick()
+        if e is not None and k >= int(0.3 / DT):
+            rest_pos.append(e.raw_pos.copy())
+            rest_spd.append(e.speed)
+    _measure_noise(rest_pos, rest_spd)
+    print(f"    reading wander at rest {NOISE['spread_mm']:.1f} mm, {NOISE['speed_mm_s']:.1f} mm/s -> "
+          f"break at {NOISE['break_mm']:.1f} mm & {NOISE['break_speed']:.1f} mm/s, "
+          f"rest within {NOISE['still_mm']:.1f} mm")
     i0, p0 = arm_to_rest(first_sign)
     home = float(cmd[idx])
     if np.linalg.norm(p0) > START_RADIUS_MM + 10.0:
@@ -278,13 +309,13 @@ def _segment_stats(log, seg):
         t_cur, p_cur = pre[idx_f]
         if t_cur < t_min_onset:
             break
-        if np.linalg.norm(p_cur - start) < ONSET_MM:
+        if np.linalg.norm(p_cur - start) < NOISE["onset_mm"]:
             t_onset = t_cur
             break
 
     t_stop = frames[-1][0]
     for t, p in reversed(frames):
-        if t <= t_onset or np.linalg.norm(p - rest) >= ONSET_MM:
+        if t <= t_onset or np.linalg.norm(p - rest) >= NOISE["onset_mm"]:
             break
         t_stop = t
 
@@ -333,7 +364,7 @@ def _stabilize_axis(tracker, vision, clock, idx, level):
                 recent.popleft()
             if recent and now - recent[0][0] >= STILL_S - 2 * DT and len(recent) >= 5:
                 pts = np.array([p for _, p in recent])
-                if np.max(np.linalg.norm(pts - pts.mean(axis=0), axis=1)) < STILL_MM:
+                if np.max(np.linalg.norm(pts - pts.mean(axis=0), axis=1)) < NOISE["still_mm"]:
                     ok = True
                     break
             cmd[idx] += sign * rate
@@ -407,7 +438,7 @@ def calibrate_friction(tracker, vision, clock, recenter, level0=np.zeros(2), rou
                                f"({math.degrees(bp):+.2f} vs {math.degrees(bm):+.2f}deg)")
                 elif st[1]["dir"] @ st[-1]["dir"] > MAX_DIR_COS:
                     problem = "the + and - slides did not go opposite ways"
-                elif min(st[1]["moved_mm"], st[-1]["moved_mm"]) < BREAK_MM:
+                elif min(st[1]["moved_mm"], st[-1]["moved_mm"]) < NOISE["break_mm"]:
                     problem = "a slide was too short to be real"
                 if problem is None:
                     break
@@ -461,6 +492,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-inner", action="store_true",
                     help="skip the Part 1 inner-loop check")
+    ap.add_argument("--vision", choices=["tof", "camera"], default="tof",
+                    help="weight sensor: VL53L9 ToF (tray_tof.py) or RGB camera (tray_vision.py)")
     ap.add_argument("--from-startup-pose", action="store_true",
                     help="start the first sweep from the startup pose instead of the IMU's gravity zero")
     args = ap.parse_args()
@@ -475,13 +508,20 @@ def main():
         robot.disconnect()
         raise SystemExit("no IMU data in 5s")
 
-    vision = tv.VisionThread()
+    global SAFE_RADIUS_MM
+    if args.vision == "tof":
+        import tray_tof
+        vision = tray_tof.ToFVisionThread()
+        # same margin inside the rim as the camera setting (73 - 62 = 11 mm), in ToF mm
+        SAFE_RADIUS_MM = tray_tof.RIM_MM - (fc.RIM_MM - SAFE_RADIUS_MM)
+    else:
+        vision = tv.VisionThread()
     vision.start()
-    time.sleep(1.0)
+    time.sleep(1.5)
     if not vision.markers_ok():
         vision.stop()
         robot.disconnect()
-        raise SystemExit(f"fewer than {tv.MIN_MARKERS} of the 4 tray markers visible — check the camera")
+        raise SystemExit(f"fewer than {tv.MIN_MARKERS} of the 4 tray markers visible — check the {args.vision}")
 
     clock = fc.RealClock()
     try:
@@ -489,6 +529,15 @@ def main():
         roll_offset, pitch_offset = db.startup(robot)
 
         tracker = fc.make_tilt_tracker(robot, J_pinv, roll_offset, pitch_offset)
+
+        if args.vision == "tof":
+            print("[Init] recording the empty-tray ToF background (3 s) — keep the tray EMPTY ...")
+            vision.start_background_capture()
+            hold(tracker, clock, 3.0, np.zeros(2))
+            n_bg = vision.finish_background_capture()
+            if n_bg < 30:
+                raise RuntimeError(f"ToF background: only {n_bg} frames with all 4 markers")
+            print(f"[Init] ToF background from {n_bg} frames; safe radius {SAFE_RADIUS_MM:.0f} mm.")
 
         inner = None
         if not args.skip_inner:

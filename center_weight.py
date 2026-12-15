@@ -23,6 +23,7 @@ import numpy as np
 
 import dashboard as db
 import friction_control as fc
+import tray_tof
 import tray_vision as tv
 from iNemo_wrapper import iNemoEngine
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
@@ -61,6 +62,8 @@ def main():
                     help="run time in seconds (default 0 = run forever until Ctrl+C)")
     ap.add_argument("--log", default=None,
                     help="CSV trace path (default: runs/run_<timestamp>.csv)")
+    ap.add_argument("--vision", choices=["tof", "camera"], default="tof",
+                    help="weight sensor: VL53L9 ToF (tray_tof.py) or RGB camera (tray_vision.py)")
     args = ap.parse_args()
 
     if args.log is None:
@@ -83,13 +86,16 @@ def main():
         raise SystemExit("no IMU data in 5s")
     print("[Init] IMU live.")
 
-    vision = tv.VisionThread(debug_dropouts=True)
+    if args.vision == "tof":
+        vision = tray_tof.ToFVisionThread(debug_dropouts=True)
+    else:
+        vision = tv.VisionThread(debug_dropouts=True)
     vision.start()
-    time.sleep(1.0)
+    time.sleep(1.5)
     if not vision.markers_ok():
         vision.stop()
         robot.disconnect()
-        raise SystemExit(f"fewer than {tv.MIN_MARKERS} of the 4 tray markers visible — check the camera")
+        raise SystemExit(f"fewer than {tv.MIN_MARKERS} of the 4 tray markers visible — check the {args.vision}")
 
     log_rows = []
 
@@ -102,6 +108,17 @@ def main():
               f"{math.degrees(level[1]):+.2f}) deg from the startup pose — moving there")
         hold(tracker, level, 1.5)
 
+        if args.vision == "tof":
+            # The background (claw) depends on the pose the tray is held in, so record it
+            # here: empty tray, held at the level the controller works around.
+            print("[Init] recording the empty-tray ToF background (3 s) ...")
+            vision.start_background_capture()
+            hold(tracker, level, 3.0)
+            n_bg = vision.finish_background_capture()
+            if n_bg < 30:
+                raise RuntimeError(f"ToF background: only {n_bg} frames with all 4 markers")
+            print(f"[Init] ToF background from {n_bg} frames.")
+
         print(f"\n>>> Place the weight on the tray, away from the target "
               f"({args.target[0]:+.0f}, {args.target[1]:+.0f}) mm.")
         print(">>> The arm is holding level — safe to reach in.")
@@ -112,7 +129,8 @@ def main():
               f"Centering starts in 2s — hands clear.")
         hold(tracker, level, 2.0)
 
-        ctrl = fc.FrictionController(calib, args.target)
+        rim = tray_tof.RIM_MM if args.vision == "tof" else fc.RIM_MM
+        ctrl = fc.FrictionController(calib, args.target, rim_mm=rim)
         est = fc.WeightEstimator()
         t0 = time.monotonic()
         next_print = 0.0
